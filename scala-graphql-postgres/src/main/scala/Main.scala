@@ -1,34 +1,40 @@
 // src/main/scala/Main.scala
-import java.sql.{Connection, DriverManager, SQLException}
+import caliban.PekkoHttpAdapter
+import sttp.tapir.server.pekkohttp.PekkoHttpServerOptions
+import org.apache.pekko.http.scaladsl.server.Route
+import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko.http.scaladsl.Http
+import org.apache.pekko.http.scaladsl.server.Directives._
+import zio.{Runtime, Unsafe}
+import scala.concurrent.ExecutionContextExecutor
+import graphql.GraphQLApi
 
-object Main extends App {
-
+object MainApp extends App {
+  implicit val system: ActorSystem = ActorSystem("graphql-pekko-system")
+  implicit val executionContext: ExecutionContextExecutor = system.dispatcher
   
-  val url = "jdbc:postgresql://localhost:5432/scala_graphql"
-  val username = "rey"
-  val password = "rey"
+  implicit val runtime: Runtime[Any] = Runtime.default
+  val interpreter = Unsafe.unsafe { implicit u =>
+    runtime.unsafe.run(GraphQLApi.interpreter).getOrThrow()
+  }
 
-  var connection: Connection = null
+  val route: Route = {
+    val httpInterpreter = caliban.interop.tapir.HttpInterpreter(interpreter)
+    val adapter = caliban.PekkoHttpAdapter(PekkoHttpServerOptions.default(executionContext))
 
-  try {
-
-    Class.forName("org.postgresql.Driver")
-    connection = DriverManager.getConnection(url, username, password)
-    
-    if (connection != null && !connection.isClosed) {
-      println("Successfully connected to the POSTGRES database!")
-      // scala.io.StdIn.readLine()
-      // Perform database operations here (Statements, Queries, etc.)
-    }
-  } catch {
-    case e: ClassNotFoundException => 
-      println(s"POSTGRES JDBC Driver not found on the classpath: ${e.getMessage}")
-    case e: SQLException => 
-      println(s"Database connection failed: ${e.getMessage}")
-  } finally {
-    if (connection != null && !connection.isClosed) {
-      connection.close()
-      println("Database connection closed.")
+    path("graphql") {
+      adapter.makeHttpService(httpInterpreter)
+    } ~
+    path("playground") {
+        adapter.makeGraphiqlService(apiPath = "/graphql") 
     }
   }
+
+  val bindingFuture = Http().newServerAt("localhost", 8080).bind(route)
+  println("Server online at http://localhost:8080/playground")
+
+  scala.io.StdIn.readLine()
+  bindingFuture
+    .flatMap(_.unbind())
+    .onComplete(_ => system.terminate())
 }
